@@ -52,9 +52,11 @@ mac-unlock preflight --clear-first
 mac-unlock unlock --dry-run --clear-first
 # 仅在用户明确授权本次机器操作与清空此密码框时执行：
 mac-unlock unlock --authorize --clear-first
+# 全自动远程解锁（SSH）：唤醒、显示密码框、单次提交：
+mac-unlock unlock --authorize --wake-display --prepare-field --clear-first --wait-desktop
 ```
 
-`status`、`preflight` 与 `--dry-run` 绝不读取凭据，亦不发送输入。`already_unlocked` 仅表示无需操作（no-op），不证明权限或凭据已就绪。无参数运行 CLI 仅输出帮助；`mac-unlock --help` 列出所有命令（包括经显式授权的重新锁屏）。
+`status`、`preflight` 与 `--dry-run` 绝不读取凭据；它们唯一可能发出的输出事件是 `--prepare-field` 的一次 Return 按键（绝不输入或提交密码）。`already_unlocked` 仅表示无需操作（no-op），不证明权限或凭据已就绪。无参数运行 CLI 仅输出帮助；`mac-unlock --help` 列出所有命令（包括经显式授权的重新锁屏）。
 
 默认解锁要求密码框经核验为空；若 macOS 未暴露字符数则直接阻断。经显式授权的 `--clear-first` 会在单次提交前向已核验的密码框发送 Command-A/Delete。目标与凭据检查优先执行，凭据读取失败即刻中止且不清空。回执记录实际空框证据，不声称已独立证实清空。
 
@@ -73,7 +75,24 @@ mac-unlock unlock --authorize --clear-first --wake-display --wait-desktop
 
 - `--wake-display`（preflight、dry-run、unlock）：用 `IOPMAssertionDeclareUserActivity` 声明用户活动（不发按键、不涉及密码），最多等待 6 秒直到显示器唤醒且锁屏界面可见，然后重新执行全部常规检查。回执字段 `wakePerformed`。不加此参数则不唤醒。不能把电脑从系统睡眠中恢复。
 - `--wait-desktop`（授权解锁）：`unlocked_confirmed` 后最多等待 5 秒，直到锁屏界面离开屏幕。回执字段 `desktopReady`（为 `false` 不改变退出码 0）。
-- CLI 按命令等待回执（只读 20 秒、解锁 30 秒、带唤醒的解锁 45 秒、setup 30 分钟）。超时输出 `receipt_timeout_no_retry` 并附 App 的 `stderrTail`（App 从不输出密码）。
+- CLI 按命令等待回执（只读 20 秒、解锁 30 秒、带唤醒的解锁 45 秒、setup 30 分钟；`--prepare-field` 增加 10 秒）。超时输出 `receipt_timeout_no_retry` 并附 App 的 `stderrTail`（App 从不输出密码）。
+
+### 密码框预准备（`--prepare-field`）
+
+唤醒显示器后，锁屏可能停留在时钟视图，没有聚焦的密码框（`field_role_unverified`）。`--prepare-field`（preflight、dry-run、unlock）只解决这一种状态：
+
+- 先核验锁定的控制台会话、输入权限、显示器已唤醒，以及同用户唯一 `loginwindow` 的屏上锁屏界面——与解锁相同的检查。
+- 若安全密码框已可核验，则不发送任何事件（`already_verified`）。
+- 否则，仅当焦点证据能排除「安全密码框正被聚焦」时（例如 `field_role_unverified` 或 AX 焦点错误），才向已核验的 loginwindow PID 投递一次 Return 按键，然后最多等待 4 秒让密码框可核验。没有第二次按键、没有打字、不读取凭据；preflight 与 dry-run 绝不触碰 Keychain。
+- 无法排除「安全密码框正被聚焦」的证据（例如 `field_enabled_unverified`、`field_focused_unverified`）会以 `field_evidence_unsafe` 阻断而不发送 Return，因此该按键永远不会提交密码。
+- 回执字段：`prepareFieldRequested`、`prepareReturnSent`、`prepareFieldResult`（`already_verified`、`field_verified_after_return`、`field_unverified_after_return`，或阻断原因如 `display_asleep`）。
+
+```sh
+mac-unlock preflight --wake-display --prepare-field
+mac-unlock unlock --authorize --wake-display --prepare-field --clear-first --wait-desktop
+```
+
+预准备会发送输入，因此与解锁共用同一用户级互斥锁，并发运行无法交错。预准备之后，正常解锁流程仍执行全部检查，包括每个按键对之前的同字段核验。
 
 尝试失败后先停止，不要重复提交。`View is hidden`、`userIsActiveCheck` 返回 `0` 等日志表示界面未就绪，不代表密码错误。新的尝试须由用户重新请求并重新预检。
 
@@ -126,6 +145,7 @@ OTHER_INPUT=restore              # 或 veto：电视在其他输入/应用时拒
 ## 安全与限制
 
 - 必须核验本人控制台 UID/会话与锁屏状态。目标必须是同用户唯一的 `loginwindow` 进程及其精确 bundle 与可执行文件，且密码框必须安全、已启用并已聚焦。
+- `--prepare-field` 最多发送一次 Return 按键，仅发给已核验的 loginwindow PID，且仅在焦点证据证明没有安全密码框被聚焦时；无法确认的字段状态绝不发送按键。
 - 权限与目标守卫通过后才读取独立凭据；Keychain 拒绝即刻终止，不弹窗提示，亦不清空输入框。
 - 解锁前预先分配所有输入事件，定向投递到已核验的 PID，并在每对事件前复核同一字段与会话。焦点改变或部分输入立即终止且无重试。并发尝试不可交错。
 - 成功必须以独立观察到会话转为已解锁为准；仅投递事件不构成确认。macOS 辅助功能与事件投递仍受系统竞态限制；本工具并非特权登录插件。

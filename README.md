@@ -52,9 +52,11 @@ mac-unlock preflight --clear-first
 mac-unlock unlock --dry-run --clear-first
 # Run only with explicit user authorization for this machine action and field clearing:
 mac-unlock unlock --authorize --clear-first
+# Fully automated remote unlock (SSH): wake, reveal the password field, one submission:
+mac-unlock unlock --authorize --wake-display --prepare-field --clear-first --wait-desktop
 ```
 
-`status`, `preflight`, and `--dry-run` never read credentials or emit input. An `already_unlocked` receipt is a no-op and does not verify that permissions or credentials are ready. Invoking the CLI without arguments displays help; `mac-unlock --help` documents all commands, including explicitly authorized relocking.
+`status`, `preflight`, and `--dry-run` never read credentials; their only possible output event is the single Return keystroke of `--prepare-field` (never typing or submitting a password). An `already_unlocked` receipt is a no-op and does not verify that permissions or credentials are ready. Invoking the CLI without arguments displays help; `mac-unlock --help` documents all commands, including explicitly authorized relocking.
 
 By default, unlock requires a verified empty password field; if macOS hides the character count, the operation blocks. When explicitly authorized, `--clear-first` dispatches Command-A/Delete to the verified field before a single password submission. Target and credential guards run first; credential read failure aborts immediately without clearing. Receipts record observed empty-field evidence without claiming independent verification of clearing.
 
@@ -73,7 +75,24 @@ mac-unlock unlock --authorize --clear-first --wake-display --wait-desktop
 
 - `--wake-display` (preflight, dry-run, unlock): declares user activity with `IOPMAssertionDeclareUserActivity` (no key events, no secrets), waits up to 6 s for an awake display and visible lock UI, then runs every normal check again. Receipt: `wakePerformed`. Without the flag nothing is woken. It does not resume a computer from system sleep.
 - `--wait-desktop` (authorized unlock): after `unlocked_confirmed`, waits up to 5 s for the lock UI to leave the screen. Receipt: `desktopReady` (`false` does not change exit code 0).
-- The CLI waits per command for a receipt (20 s read-only, 30 s unlock, 45 s unlock with wake, 30 min setup). On timeout it prints `receipt_timeout_no_retry` with `stderrTail` from the App (the App never prints secrets).
+- The CLI waits per command for a receipt (20 s read-only, 30 s unlock, 45 s unlock with wake, 30 min setup; `--prepare-field` adds 10 s). On timeout it prints `receipt_timeout_no_retry` with `stderrTail` from the App (the App never prints secrets).
+
+### Password field preparation (`--prepare-field`)
+
+Waking the display can leave the lock screen on its clock view with no focused password field (`field_role_unverified`). `--prepare-field` (preflight, dry-run, unlock) resolves exactly that state, and nothing else:
+
+- Verifies the locked console session, input permissions, awake display, and the on-screen lock UI of the unique same-user `loginwindow` — the same checks as unlocking.
+- If the secure password field already verifies, nothing is sent (`already_verified`).
+- Otherwise, only when the observed focus evidence rules out a focused secure field (for example `field_role_unverified` or an AX focus error), exactly one Return keystroke is posted to the verified loginwindow PID, then the tool waits up to 4 s for the field to verify. There is no second keystroke, no typing, and no credential access; preflight and dry-run never touch the Keychain.
+- Evidence that cannot rule out a focused secure field (for example `field_enabled_unverified` or `field_focused_unverified`) blocks with `field_evidence_unsafe` instead of sending Return, so the keystroke can never submit a password.
+- Receipt: `prepareFieldRequested`, `prepareReturnSent`, and `prepareFieldResult` (`already_verified`, `field_verified_after_return`, `field_unverified_after_return`, or the blocking reason such as `display_asleep`).
+
+```sh
+mac-unlock preflight --wake-display --prepare-field
+mac-unlock unlock --authorize --wake-display --prepare-field --clear-first --wait-desktop
+```
+
+Preparation sends input, so it runs under the same per-user exclusive lock as an unlock; concurrent runs cannot interleave. After preparation the normal attempt still runs every check, including the same-field validation before each event pair.
 
 If an attempt fails, stop rather than resubmitting. Log lines such as `View is hidden` or `userIsActiveCheck` returning `0` point to a hidden interface, not a wrong password. A new attempt needs a fresh user request and a new preflight.
 
@@ -126,6 +145,7 @@ OTHER_INPUT=restore              # or veto: refuse to wake while the TV shows an
 ## Safety and limits
 
 - Must verify the user's console UID, session, and lock state. The target must be the unique, same-user `loginwindow` process matching the expected bundle and binary, with a focused, enabled secure text field.
+- `--prepare-field` sends at most one Return keystroke, only to the verified loginwindow PID, and only when the focus evidence proves no secure field is focused; unknown field states are never keystroked.
 - Target and permission guards execute before retrieving credentials. Keychain refusal aborts without prompting or clearing the field.
 - For unlocking, all input events are pre-allocated, directed to the verified PID, and guarded against the same field and session before each pair. Focus loss or partial input halts execution without retrying. Concurrent runs cannot interleave.
 - Success requires independently confirming the session transitioned to unlocked; event posting alone is not confirmation. macOS event delivery is subject to system timing; this is not a privileged login plugin.

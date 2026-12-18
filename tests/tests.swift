@@ -113,6 +113,72 @@ import Darwin
         }
         let json2 = String(data: try JSONEncoder().encode(Receipt(command: "unlock", result: "display_asleep", lockState: .locked, submitted: false, code: 2, sessionVerified: true, accessibility: true, postEvents: true, passwordTargetVerified: false, credential: "not_queried", displayAsleep: true)), encoding: .utf8)!
         check(json2.contains("\"displayAsleep\":true") && json2.contains("\"wakePerformed\":false") && !json2.contains("desktopReady"), "receipt display fields")
+        // --prepare-field: reveal decision is evidence-gated, never touches credentials.
+        var prepStart = ready
+        prepStart.targetOK = false
+        prepStart.emptyFieldVerified = false
+        prepStart.targetReason = "field_role_unverified"
+        check(prepareGate(prepStart) == "send_return", "hidden password view of verified lock UI may be revealed")
+        check(prepareGate(ready) == "already_verified", "verified secure field never receives a keystroke")
+        var prepAsleep = prepStart; prepAsleep.displayAsleep = true
+        check(prepareGate(prepAsleep) == "display_asleep", "asleep display blocks preparation")
+        var prepHidden = prepStart; prepHidden.lockUIVisible = false
+        check(prepareGate(prepHidden) == "lock_ui_not_visible", "hidden lock UI blocks preparation")
+        var prepUnlocked = prepStart; prepUnlocked.state = .unlocked
+        check(prepareGate(prepUnlocked) == "already_unlocked", "unlocked session needs no preparation")
+        var prepUnknown = prepStart; prepUnknown.state = .unknown
+        check(prepareGate(prepUnknown) == "lock_unknown", "unknown lock state fails closed")
+        var prepNoSession = prepStart; prepNoSession.sessionOK = false
+        check(prepareGate(prepNoSession) == "session_unverified", "unverified session blocks preparation")
+        var prepNoPerms = prepStart; prepNoPerms.ax = false
+        check(prepareGate(prepNoPerms) == "input_permission_missing", "missing AX blocks preparation")
+        var prepRisky = prepStart
+        for reason in ["field_enabled_unverified", "field_focused_unverified", "password_target_unverified", "loginwindow_identity_or_uid_unverified"] {
+            prepRisky.targetReason = reason
+            check(prepareGate(prepRisky) == "field_evidence_unsafe", "unknown field state \(reason) never receives Return")
+        }
+        check(returnKeyAllowed("loginwindow_focused_element_error_-25208"), "AX focus error is safe reveal evidence")
+        check(returnKeyAllowed("field_secure_subrole_unverified") && returnKeyAllowed("field_pid_unverified"), "non-secure focus evidence is safe")
+        check(!returnKeyAllowed("field_enabled_unverified") && !returnKeyAllowed("field_focused_unverified"), "unknown emptiness never allows Return")
+        var verifiedAfter = ready
+        verifiedAfter.emptyFieldVerified = true
+        var returns = 0
+        let prepOK = prepareField(initial: prepStart, loginwindowPID: { 42 }, observe: { verifiedAfter },
+                                  sendReturn: { _ in returns += 1; return true }, tick: { false })
+        check(prepOK.sentReturn && prepOK.result == "field_verified_after_return" && returns == 1 && prepOK.snapshot.targetOK, "exactly one Return, then verified")
+        returns = 0
+        var ticks = 0
+        let prepTimeout = prepareField(initial: prepStart, loginwindowPID: { 42 }, observe: { prepStart },
+                                       sendReturn: { _ in returns += 1; return true }, tick: { ticks += 1; return ticks < 5 })
+        check(prepTimeout.sentReturn && prepTimeout.result == "field_unverified_after_return" && returns == 1 && ticks == 5, "bounded wait, single Return, no retry")
+        returns = 0
+        let prepRefused = prepareField(initial: prepStart, loginwindowPID: { 42 }, observe: { prepStart },
+                                       sendReturn: { _ in returns += 1; return false }, tick: { false })
+        check(!prepRefused.sentReturn && prepRefused.result == "return_event_refused" && returns == 1, "refused keystroke aborts without wait")
+        let prepNoLW = prepareField(initial: prepStart, loginwindowPID: { nil }, observe: { prepStart },
+                                    sendReturn: { _ in returns += 1; return true }, tick: { false })
+        check(prepNoLW.result == "loginwindow_identity_or_uid_unverified" && returns == 1, "missing loginwindow identity sends nothing")
+        var changedPrep = prepStart; changedPrep.sessionID = 10
+        let prepRace = prepareField(initial: prepStart, loginwindowPID: { 42 }, observe: { changedPrep },
+                                    sendReturn: { _ in returns += 1; return true }, tick: { false })
+        check(prepRace.result == "state_changed_before_input" && returns == 1, "session change before Return blocks input")
+        var gateSends = 0
+        let prepSkip = prepareField(initial: ready, loginwindowPID: { 42 }, observe: { ready },
+                                    sendReturn: { _ in gateSends += 1; return true }, tick: { false })
+        check(prepSkip.result == "already_verified" && gateSends == 0 && prepSkip.snapshot.targetOK, "already-verified field: no keystroke, no wait")
+        check(prepareGate(prepStart).isEmpty == false && prepareField(initial: prepAsleep, loginwindowPID: { 42 }, observe: { prepAsleep }, sendReturn: { _ in gateSends += 1; return true }, tick: { false }).result == "display_asleep" && gateSends == 0, "blocked gates never reach sendReturn")
+        check(parseArguments(["preflight", "--prepare-field"]) != nil, "preflight prepare-field")
+        check(parseArguments(["unlock", "--dry-run", "--prepare-field", "--wake-display"]) != nil, "dry-run prepare-field")
+        check(parseArguments(["unlock", "--authorize", "--prepare-field", "--clear-first", "--wake-display", "--wait-desktop"]) != nil, "authorize prepare-field any order")
+        for bad in [["relock", "--authorize", "--prepare-field"], ["status", "--prepare-field"],
+                    ["setup", "--local-user", "--prepare-field"], ["preflight", "--prepare-field", "--prepare-field"]] {
+            check(parseArguments(bad) == nil, "reject prepare \(bad)")
+        }
+        let prepReceipt = String(data: try JSONEncoder().encode(Receipt(command: "preflight", result: "ready", lockState: .locked, submitted: false, code: 0,
+                                                                        sessionVerified: true, accessibility: true, postEvents: true, passwordTargetVerified: true, credential: "not_queried",
+                                                                        prepareFieldRequested: true, prepareReturnSent: true, prepareFieldResult: "field_verified_after_return")), encoding: .utf8)!
+        check(prepReceipt.contains("\"prepareReturnSent\":true") && prepReceipt.contains("\"prepareFieldResult\":\"field_verified_after_return\"") &&
+              prepReceipt.contains("\"credential\":\"not_queried\"") && !prepReceipt.contains("password\""), "prepare receipt reports actions without secrets")
         let evidence = FileManager.default.temporaryDirectory.appendingPathComponent("mac-unlock-tests-\(getpid())-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: evidence) }
         try FileManager.default.createDirectory(at: evidence, withIntermediateDirectories: true)

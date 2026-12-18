@@ -153,6 +153,31 @@ func waitDesktop(session: Snapshot) -> Bool {
     } while ProcessInfo.processInfo.systemUptime < deadline
     return false
 }
+// One Return key pair, posted only to the verified loginwindow PID; no flags, no text.
+// Experimentally confirmed reveal gesture: with the password view hidden, a single
+// Return on the locked console focuses the secure password field.
+func postReturn(to pid: pid_t) -> Bool {
+    guard let source = CGEventSource(stateID: .hidSystemState),
+          let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else { return false }
+    down.flags = []
+    up.flags = []
+    down.postToPid(pid)
+    up.postToPid(pid)
+    return true
+}
+// Production wiring for the synthetic prepareField plan; the wait is bounded (4 s).
+func preparePasswordField(initial: Snapshot) -> FieldPreparation {
+    let deadline = ProcessInfo.processInfo.systemUptime + 4
+    return prepareField(initial: initial,
+                        loginwindowPID: { loginwindow()?.processIdentifier },
+                        observe: { snapshot() },
+                        sendReturn: { postReturn(to: $0) },
+                        tick: {
+                            Thread.sleep(forTimeInterval: 0.2)
+                            return ProcessInfo.processInfo.systemUptime < deadline
+                        })
+}
 // Fixed per-user private location independent of TMPDIR.
 func lockDirectory() -> String? {
     var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
